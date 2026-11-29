@@ -56,6 +56,21 @@ fine can still score.  Next to a proline the energy is divided by 3, as
 molprobify does.  The scored average over all omegas is phenix's sigma
 showing; ground_factory omega_esd=X changes that sigma for every omega.
 
+Rotamers and Ramachandran residues (rotarama=FILE from rotarama_targets.py;
+ground_factory rotarama=1) are two more categories, ROTA and RAMA: rotas=N
+and ramas=N residues per cycle (default maxadd), every dihedral of a picked
+residue (its chis, or phi and psi) restrained harmonically to the nearest
+Favored conformation.  Their table entries are TORSION lines marked rr=ROTA
+or rr=RAMA; each time a residue is picked its entries take its current
+target (and, if that target is new to the entry, the starting sigma again).
+A chi changes phenix's own restraint, so it follows the rules above
+(starts at natural sigma/1.5, dropped when relaxed back to it); phi and psi
+are added restraints, starting at the file's sigma and dropped once relaxed
+to 30 degrees.  Picks of these come before the torsion category's, so a chi
+both name is restrained to the rotamer target.  A residue whose rotamer is
+restrained or proposed keeps no crowbar between its own atoms, old or new: a
+crowbar learned in the old rotamer hides contacts of the new one from phenix.
+
 Table format (fudge_table.txt):
   NONBOND  C1 R1 A1 F1  C2 R2 A2 F2  dmin sigma
   BOND     C1 R1 A1 F1  C2 R2 A2 F2  value sigma
@@ -94,6 +109,9 @@ def parse_args():
                    help="torsions, CB deviations included, per cycle (default maxadd)")
     p.add_argument("--planes",      type=int,   default=-1, help="planes per cycle (default maxadd)")
     p.add_argument("--omegas",      type=int,   default=-1, help="omegas per cycle (default maxadd)")
+    p.add_argument("--rotarama",    default="", help="rotamer/Rama proposals from rotarama_targets.py")
+    p.add_argument("--rotas",       type=int,   default=-1, help="rotamer residues per cycle (default maxadd)")
+    p.add_argument("--ramas",       type=int,   default=-1, help="Rama residues per cycle (default maxadd)")
     p.add_argument("--omega_esd",   type=float, default=0.0,
                    help="phenix's omega sigma in refinement, if overridden (ground_factory omega_esd)")
     p.add_argument("--tighten",     type=float, default=1.5,
@@ -398,6 +416,41 @@ def extract_proposals(fullgeo_path, sigma_fudge, geo_path="", cbetadev_path="", 
     # worst first across fullgeo and CBdev (stable, so ties keep file order)
     proposals.sort(key=lambda p: -p[1].get("_energy", 0.0))
     return proposals
+
+def rotarama_proposals(path):
+    """Rotamer and Rama proposals from rotarama_targets.py, one per dihedral, worst residue first:
+       ROTA|RAMA energy item TORSION C1 R1 A1 F1 ... C4 R4 A4 F4 target sigma period"""
+    proposals = []
+    if not path or not os.path.exists(path):
+        return proposals
+    with open(path) as f:
+        for line in f:
+            w = line.split()
+            if len(w) != 23 or w[0] not in ("ROTA", "RAMA") or w[3] != "TORSION":
+                continue
+            proposals.append((w[3:], {"_via": w[0], "_energy": float(w[1]), "_item": w[2]}))
+    proposals.sort(key=lambda p: -p[1]["_energy"])
+    return proposals
+
+def rotamer_residues(entries):
+    """(chain, resi) -> altids of every residue whose rotamer the table restrains (rr=ROTA) or a ROTA proposal names
+    (the altid of its chis' last atom: the side chain's conformer)."""
+    out = {}
+    for fields, attrs in entries:
+        if fields[0] == "TORSION" and "ROTA" in (attrs.get("rr"), attrs.get("_via")):
+            c, r, a, f = fields[13:17]
+            out.setdefault((c, r), set()).add(f)
+    return out
+
+def intra_rotamer(fields, attrs, residues):
+    """A crowbar between two atoms of one of those residues (its conformer or blank).  A crowbar is in phenix's bond
+    graph, so one learned in the old rotamer switches off contacts of the new one: Mac1 Lys29 B's CA...CD crowbar hid
+    HA...HD3 from phenix's nonbonded terms, and it sat at 1.7-1.8 A once the residue reached its Favored rotamer."""
+    if fields[0] != "NONBOND" or attrs.get("sym"):
+        return False
+    (c1, r1, a1, f1), (c2, r2, a2, f2) = fields[1:5], fields[5:9]
+    alts = residues.get((c1, r1))
+    return (c1, r1) == (c2, r2) and alts is not None and f1 in alts | {"_"} and f2 in alts | {"_"}
 
 # ---------------------------------------------------------------------------
 # Planes
@@ -766,6 +819,8 @@ def load_table(table_path):
 # Tightening floors, the same as reweight_opts_runme.com except crowbars (NONBOND),
 # which can get as tight as a torsion before they are lengthened
 FLOORS = {"NONBOND": 0.01, "BOND": 0.001, "ANGLE": 0.01, "TORSION": 0.01, "PLANE": 0.001}
+# an added rotamer/Rama restraint (phi, psi: phenix has none) this loose does nothing: dropped
+RR_DROP = 30.0
 
 def load_ideals(fullgeo_path):
     """The scorer's ideal for every bond and angle in fullgeo, keyed like
@@ -918,16 +973,32 @@ def accumulate(proposals, table_entries, maxadd, limits={}, factor=1.5, natural=
     than it: relaxed back to it, it is dropped, since past it the edit would
     loosen the restraint; tightened, it starts from it.
 
+    Rotamer and Rama proposals (_item set) are counted by residue: a picked
+    residue gets all its dihedrals, and their entries take the proposal's
+    target and are marked rr=ROTA/RAMA.  An added one (no natural sigma) is
+    dropped once relaxed to RR_DROP.
+
     Returns the new entries and how many were tightened, lengthened, added
     and relaxed back to natural (dropped).
     """
     chosen = {}
     count  = {}
+    items  = {}
     for p in proposals:
         t = p[1].get("_via", p[0][0])     # crowbars: clash or contact list; planes
         limit = limits.get(t, maxadd)
         k = entry_key(*p)
-        if count.get(t, 0) < limit and k not in chosen:
+        if k in chosen:
+            continue
+        item = p[1].get("_item")
+        if item is not None:
+            picked = items.setdefault(t, set())
+            if item not in picked:
+                if len(picked) >= limit:
+                    continue
+                picked.add(item)
+            chosen[k] = p
+        elif count.get(t, 0) < limit:
             chosen[k] = p
             count[t] = count.get(t, 0) + 1
 
@@ -944,6 +1015,17 @@ def accumulate(proposals, table_entries, maxadd, limits={}, factor=1.5, natural=
         nat = natural.get(k)
         in_table.add(k)
         if k in chosen:
+            cattrs = chosen[k][1]
+            if cattrs.get("_item") is not None:
+                # rotamer/Rama: the residue's current nearest Favored target.  A new target (an entry of another
+                # category taken over, or a jump of > 30 degrees) starts again from the restraint's own sigma (or
+                # the proposal's): the old one's sigma was earned toward another angle (Mac1 Lys29 B's chi3 entry
+                # pulled to the periodic minimum at sigma 1.2 became a rotamer target at 0.8)
+                old, new = float(fields[17]), float(chosen[k][0][17])
+                if attrs.get("rr") != cattrs["_via"] or abs((new - old + 180) % 360 - 180) > 30:
+                    sig = nat if nat is not None else float(chosen[k][0][si]) * factor
+                fields[17] = chosen[k][0][17]
+                attrs = dict(attrs, rr=cattrs["_via"])
             if t == "NONBOND" and sig / factor < FLOORS[t]:
                 fields[9] = f"{float(fields[9]) + CROWBAR_STEP:.4f}"
                 nlengthened += 1
@@ -958,6 +1040,8 @@ def accumulate(proposals, table_entries, maxadd, limits={}, factor=1.5, natural=
             if nat is not None and sig >= nat:
                 nnatural += 1
                 continue
+            if attrs.get("rr") and nat is None and sig >= RR_DROP:
+                continue
         fields[si] = f"{sig:.6f}"
         new_entries.append((fields, attrs))
     ntightened = len(in_table & chosen.keys())
@@ -970,9 +1054,16 @@ def accumulate(proposals, table_entries, maxadd, limits={}, factor=1.5, natural=
         if k not in in_table:
             fields = list(fields)
             adds = attrs.get("_via") in ("CLASH", "NONBOND", "PLANE", "CBDEV")
+            rr = attrs.get("_via") if attrs.get("_item") is not None else None
             attrs = {a: v for a, v in attrs.items() if not a.startswith("_")}
-            if not adds:
-                si = sigma_index(fields)
+            si = sigma_index(fields)
+            if rr:
+                # a chi changes phenix's restraint (start one step tighter than its sigma); phi/psi are added
+                attrs["rr"] = rr
+                nat = natural.get(k)
+                if nat is not None:
+                    fields[si] = f"{tighten(fields, nat, factor):.6f}"
+            elif not adds:
                 fields[si] = f"{tighten(fields, float(fields[si]), factor):.6f}"
             new_entries.append((fields, attrs))
             nadded += 1
@@ -1123,13 +1214,20 @@ def main():
                                      neighbours, dihedrals, args.sigma_fudge)
     else:
         print(f"fudgeify: no {pdb}, so no planes", file=sys.stderr)
+    # first, so a chi the torsion category also names gets the rotamer target
+    proposals = rotarama_proposals(args.rotarama) + proposals
     limits = {t: n for t, n in (("CLASH", args.crowbars), ("NONBOND", args.crowbars),
                                 ("BOND", args.bonds), ("ANGLE", args.angles),
                                 ("TORSION", args.torsions), ("PLANE", args.planes),
-                                ("OMEGA", args.omegas)) if n >= 0}
+                                ("OMEGA", args.omegas), ("ROTA", args.rotas), ("RAMA", args.ramas)) if n >= 0}
     # a CB deviation is a pair of pseudo-dihedrals, counted against the torsion limit
     limits["CBDEV"] = 2 * limits.get("TORSION", args.maxadd)
     table = load_table(args.table)
+    # a residue the rotamer handler works on keeps no crowbar inside itself (see intra_rotamer)
+    rres = rotamer_residues(table + [p for p in proposals if p[1].get("_via") == "ROTA"])
+    nintra = sum(1 for f, a in table if intra_rotamer(f, a, rres))
+    table = [(f, a) for f, a in table if not intra_rotamer(f, a, rres)]
+    proposals = [p for p in proposals if not intra_rotamer(p[0], p[1], rres)]
     nrefreshed = refresh_ideals(table, load_ideals(args.fullgeo))
     geo_ideals = load_geo_ideals(args.geo)
     natural = natural_sigmas(args.fullgeo, geo_ideals, dihedrals)
@@ -1159,6 +1257,12 @@ def main():
         worst = f"; worst {' '.join(close[0][2].split('|', 1)[1].split())} (energy {close[0][0]:g})"
     print(f"fudgeify: {ncrowbars} crowbars switch off or weaken {listed} other scored contacts,"
           f" {len(close)} of them now too close{worst}")
+    if args.rotarama:
+        rr = [(a.get("rr"), f) for f, a in new_entries if a.get("rr")]
+        print(f"fudgeify: rotamer/Rama: {sum(1 for t, f in rr if t == 'ROTA')} chi and"
+              f" {sum(1 for t, f in rr if t == 'RAMA')} phi/psi entries in the table, from"
+              f" {len(set(p[1]['_item'] for p in proposals if p[1].get('_item')))} residues proposed;"
+              f" {nintra} crowbars inside {len(rres)} rotamer residues dropped")
 
 if __name__ == "__main__":
     main()

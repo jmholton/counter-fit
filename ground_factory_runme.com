@@ -73,6 +73,14 @@
 #                        fudgelists_runme.com rebuilds the outlier lists redo_harmonics
 #                        needs, and reweight_opts is skipped (with fudgeify=1 and
 #                        engine=phenix, which wE_v2 requires, nothing reads its output)
+#     rotarama=0         if 1 (with fudgeify), rotamer and Ramachandran items below
+#                        rr_cut % are restrained toward the nearest conformation
+#                        scored >= rr_fav % (rotarama_targets.py, then fudgeify's ROTA
+#                        and RAMA categories); residues named in the override file
+#                        are left alone
+#     rotas=N ramas=N    with rotarama, residues restrained per cycle (default maxadd)
+#     rr_cut=2 rr_fav=5  with rotarama, the score (%) below which an item is chosen,
+#                        and the score of the conformation it is pulled to
 #
 #   Outputs:
 #     start_NNN.pdb    phenix-refined model each iteration
@@ -115,6 +123,11 @@ set lean          = 0
 set backoff       = 0
 set backoff_max   = 4
 set scorer        = molprobify
+set rotarama      = 0
+set rotas         = ""
+set ramas         = ""
+set rr_cut        = 2
+set rr_fav        = 5
 
 foreach Arg ( $* )
   set key = `echo $Arg | awk -F= '{print $1}'`
@@ -152,6 +165,11 @@ foreach Arg ( $* )
   if("$key" == "backoff")       set backoff       = $val
   if("$key" == "backoff_max")   set backoff_max   = $val
   if("$key" == "scorer")        set scorer        = $val
+  if("$key" == "rotarama")      set rotarama      = $val
+  if("$key" == "rotas")         set rotas         = $val
+  if("$key" == "ramas")         set ramas         = $val
+  if("$key" == "rr_cut")        set rr_cut        = $val
+  if("$key" == "rr_fav")        set rr_fav        = $val
 end
 if("$crowbars" == "") set crowbars = $maxadd
 if("$bonds" == "")    set bonds    = $maxadd
@@ -159,6 +177,8 @@ if("$angles" == "")   set angles   = $maxadd
 if("$torsions" == "") set torsions = $maxadd
 if("$planes" == "")   set planes   = $maxadd
 if("$omegas" == "")   set omegas   = $maxadd
+if("$rotas" == "")    set rotas    = $maxadd
+if("$ramas" == "")    set ramas    = $maxadd
 
 if("$pdbfile" == "" || "$mtzfile" == "") then
   echo "Usage: ground_factory_runme.com model.pdb data.mtz [options]"
@@ -214,6 +234,10 @@ if("$scorer" != "molprobify" && "$scorer" != "wE_v2") then
   exit 1
 endif
 # without molprobify's fudge files only fudgeify can restrain the outliers
+if("$rotarama" == "1" && ("$engine" != "phenix" || "$fudgeify" != "1")) then
+  echo "ERROR: rotarama=1 needs engine=phenix and fudgeify=1"
+  exit 1
+endif
 if("$scorer" == "wE_v2" && ("$engine" != "phenix" || "$fudgeify" != "1")) then
   echo "ERROR: scorer=wE_v2 needs engine=phenix and fudgeify=1"
   exit 1
@@ -522,7 +546,7 @@ EOF
 
   # Back-off: an iteration that beats the best so far takes back one halving,
   # any other adds one; with propagate the next starts from the best model
-  set fudgeargs = "maxadd=$maxadd crowbars=$crowbars bonds=$bonds angles=$angles torsions=$torsions planes=$planes omegas=$omegas"
+  set fudgeargs = "maxadd=$maxadd crowbars=$crowbars bonds=$bonds angles=$angles torsions=$torsions planes=$planes omegas=$omegas rotas=$rotas ramas=$ramas"
   if($backoff) then
     set better = `echo $energy $best_energy | awk '{print ($1+0 < $2+0)}'`
     if($better) then
@@ -533,15 +557,26 @@ EOF
       set level = `echo $level $backoff_max | awk '{print ($1<$2 ? $1+1 : $2)}'`
     endif
     if($propagate) set startpdb = $best_pdb
-    set fudgeargs = `echo $level $maxadd $crowbars $bonds $angles $torsions $planes $omegas | awk '{f=2^$1; split("maxadd crowbars bonds angles torsions planes omegas",k," "); for(i=2;i<=NF;i++){n=$i; if(n>0){n=int(n/f+0.5); if(n<1)n=1}; printf "%s=%d ", k[i-1], n}; printf "tighten=%g\n", 1+0.5/f}'`
+    set fudgeargs = `echo $level $maxadd $crowbars $bonds $angles $torsions $planes $omegas $rotas $ramas | awk '{f=2^$1; split("maxadd crowbars bonds angles torsions planes omegas rotas ramas",k," "); for(i=2;i<=NF;i++){n=$i; if(n>0){n=int(n/f+0.5); if(n<1)n=1}; printf "%s=%d ", k[i-1], n}; printf "tighten=%g\n", 1+0.5/f}'`
     echo "$num $energy $best_energy $level $fudgeargs" >> backoff.txt
     echo "back-off: level $level, next iteration from $startpdb, $fudgeargs"
   endif
 
   if($fudgeify && "$engine" == "phenix") then
+    # rotamer and Rama targets: nothing else in the factory restrains either
+    set rrarg = ""
+    if("$rotarama" == "1") then
+      phenix.python ${scriptdir}/rotarama_targets.py ${prefix}_${num}.pdb $overridearg \
+        cut=$rr_cut fav=$rr_fav out=${prefix}_${num}_rotarama.txt
+      if($status) then
+        echo "ERROR: rotarama_targets.py failed at iteration $num — stopping"
+        break
+      endif
+      set rrarg = "rotarama=${prefix}_${num}_rotarama.txt"
+    endif
     python3 ${scriptdir}/fudgeify.py ${prefix}_${num}_fullgeo.txt \
       $fudgeargs $omegafudge outfile=phenix_fudge.eff $overridearg \
-      cbetadev=${prefix}_${num}_cbetadev.log
+      cbetadev=${prefix}_${num}_cbetadev.log $rrarg
     if($status) then
       echo "ERROR: fudgeify.py failed at iteration $num — stopping"
       break

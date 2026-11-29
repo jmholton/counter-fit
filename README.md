@@ -64,6 +64,14 @@ ground_factory_runme.com  model.pdb  data.mtz  [options]
   scorer=molprobify  molprobify_runme.com, or wE_v2: wE_v2.py, the same
                      score and files in a quarter of the time (needs
                      fudgeify=1 and engine=phenix)
+  rotarama=0         if 1 (with fudgeify), rotamer and Ramachandran items
+                     below rr_cut % are restrained toward the nearest
+                     conformation scored >= rr_fav % (see Rotamers and Rama
+                     under fudgeify.py); residues in the override file are
+                     left alone
+  rotas=N ramas=N    with rotarama, residues restrained per cycle (default maxadd)
+  rr_cut=2 rr_fav=5  with rotarama, the score (%) below which a residue is
+                     chosen, and the score of the conformation it is pulled to
 ```
 
 **Outputs**
@@ -173,6 +181,9 @@ the same wE, and with `outprefix=P` the same `P_fullgeo.txt`,
 in about a quarter of the time (1aho 8 s instead of 32 s, Mac1 15 s
 instead of 45 s).  It writes none of molprobify's `refmac_opts_*.txt`
 proposals; `fudgelists_runme.com` makes the ones the factory needs.
+One difference from molprobify v2: a Rama override matches its residue number
+(molprobify matches residue number mod 64, 1aho's length, so on a longer protein
+it misses its residue and drops residue n+64's); for 1aho nothing changes.
 
 ```
 phenix.python wE_v2.py model.pdb  [cdl=True]  [cdl_interp=0]
@@ -331,11 +342,41 @@ cycle cannot move that average; ground_factory `omega_esd=X` sets phenix's
 sigma for every omega (`pdb_interpretation.peptide_link.omega_esd_override_value`).
 Cis peptides are left out.
 
+**Rotamers and Rama.**  phenix restrains neither (its chi restraints are periodic,
+so a rotamer outlier can sit in a torsion minimum, and Ramachandran restraints are
+off by default), so without help the factory cannot move a residue out of an
+outlier.  With ground_factory `rotarama=1`, `rotarama_targets.py` (phenix.python)
+lists every rotalyze/ramalyze item scored below `rr_cut` % with the nearest
+conformation scored at least `rr_fav` % (a grid search over chis, or phi and psi;
+chis written −180..180, as rotalyze evaluates them).  A rotamer target must also be
+clash-free: the side chain is built on phenix's ideal residue
+(`mmtbx/idealized_aa_residues`, superposed on N, CA, C, the model's hydrogens
+carried over), turned to the target, and checked inside the residue (also with any
+one chi 15° off, since refinement misses targets) and against the model around it;
+a residue with no clash-free Favored rotamer is left alone.  (The nearest Favored
+point can be impossible: on Mac1 every "mm" rotamer of Lys29 B puts HD3 1.8–2.0 Å
+from HA.)  One line per dihedral:
+`ROTA|RAMA energy item TORSION <4 atoms> target sigma 0`.  fudgeify reads it
+(`rotarama=FILE`) as two categories, `rotas` and `ramas` residues per cycle,
+counted by residue: a picked residue gets all its dihedrals, harmonic, marked
+`rr=ROTA` / `rr=RAMA` in the table, and takes its current target each time it is
+picked (starting again from the natural sigma when the target is new to the entry).  A chi changes phenix's own restraint (starts at its sigma/1.5, dropped
+when relaxed back to it); phi and psi are added (start at 10°, dropped at 30°).
+They are picked before the torsion category, so a chi both name gets the rotamer
+target.  A residue whose rotamer is restrained or proposed keeps no crowbar between
+its own atoms: a crowbar is in phenix's bond graph, and one learned in the old
+rotamer hides contacts of the new one (Mac1 Lys29 B: a CA…CD crowbar removed
+HA…HD3 from phenix's nonbonded terms, and they sat at 1.7–1.8 Å in the Favored
+rotamer).  A residue named in the override file is left alone (a TORSION OVERRIDE on
+N/CA/C atoms protects its Rama item, any other its rotamer): a bona fide outlier,
+one the data hold, belongs there.
+
 **Usage**
 
 ```
 python3 fudgeify.py  start_006_fullgeo.txt  [maxadd=1]  [crowbars=1]  [outfile=phenix_fudge.eff]
                      [bonds=1]  [angles=1]  [torsions=1]  [planes=1]  [omegas=1]
+                     [rotarama=start_006_rotarama.txt]  [rotas=1]  [ramas=1]
                      [table=fudge_table.txt]  [overridefile=overrides.txt]
                      [clashes=start_006_clashes.txt]  [watch=start_006_crowbars.txt]
                      [pdb=start_006.pdb]  [geo=default.geo]
