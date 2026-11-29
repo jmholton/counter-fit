@@ -70,6 +70,9 @@ to 30 degrees.  Picks of these come before the torsion category's, so a chi
 both name is restrained to the rotamer target.  A residue whose rotamer is
 restrained or proposed keeps no crowbar between its own atoms, old or new: a
 crowbar learned in the old rotamer hides contacts of the new one from phenix.
+Their sigma stops at RR_FLOOR (2 degrees); their entries count the residue's
+picks (picks=N), which ground_factory's graduation step (grad_step.py) reads;
+and no other category's proposal tightens them.
 
 Table format (fudge_table.txt):
   NONBOND  C1 R1 A1 F1  C2 R2 A2 F2  dmin sigma
@@ -821,6 +824,9 @@ def load_table(table_path):
 FLOORS = {"NONBOND": 0.01, "BOND": 0.001, "ANGLE": 0.01, "TORSION": 0.01, "PLANE": 0.001}
 # an added rotamer/Rama restraint (phi, psi: phenix has none) this loose does nothing: dropped
 RR_DROP = 30.0
+# a rotamer/Rama restraint is never tightened past this: a residue the data hold short of its target is re-picked
+# every cycle, and at the TORSION floor (0.01 deg) its chis bent bonds instead (Mac1 rr3, 23 Nov)
+RR_FLOOR = 2.0
 
 def load_ideals(fullgeo_path):
     """The scorer's ideal for every bond and angle in fullgeo, keyed like
@@ -959,9 +965,9 @@ def refresh_ideals(entries, ideals):
             nchanged += 1
     return nchanged
 
-def tighten(fields, sig, factor=1.5):
-    """sigma/factor, not below the floor for its type, and never looser."""
-    return max(sig / factor, min(sig, FLOORS.get(fields[0], 0.001)))
+def tighten(fields, sig, factor=1.5, floor=None):
+    """sigma/factor, not below the floor for its type (or floor), and never looser."""
+    return max(sig / factor, min(sig, floor if floor is not None else FLOORS.get(fields[0], 0.001)))
 
 def accumulate(proposals, table_entries, maxadd, limits={}, factor=1.5, natural={}):
     """Tighten or add the worst proposals of each category: limits[category]
@@ -975,20 +981,30 @@ def accumulate(proposals, table_entries, maxadd, limits={}, factor=1.5, natural=
 
     Rotamer and Rama proposals (_item set) are counted by residue: a picked
     residue gets all its dihedrals, and their entries take the proposal's
-    target and are marked rr=ROTA/RAMA.  An added one (no natural sigma) is
-    dropped once relaxed to RR_DROP.
+    target and are marked rr=ROTA/RAMA, count the residue's picks (picks=N,
+    for ground_factory's graduation step), and are not tightened past
+    RR_FLOOR.  An added one (no natural sigma) is dropped once relaxed to
+    RR_DROP.  Another category's proposal for an rr entry is passed over: the
+    scorer's torsion term can rate a rotamer target an outlier (Mac1 Asp22 A
+    chi2 -76 vs -30 +- 20), and the torsion category then tightened the entry
+    every cycle while it kept the rotamer target, down to the 0.01 deg floor.
 
-    Returns the new entries and how many were tightened, lengthened, added
-    and relaxed back to natural (dropped).
+    Returns the new entries and how many were tightened, lengthened, added,
+    relaxed back to natural (dropped), and passed over as rr entries.
     """
     chosen = {}
     count  = {}
     items  = {}
+    rr_keys = set(entry_key(f, a) for f, a in table_entries if a.get("rr"))
+    nconflict = 0
     for p in proposals:
         t = p[1].get("_via", p[0][0])     # crowbars: clash or contact list; planes
         limit = limits.get(t, maxadd)
         k = entry_key(*p)
         if k in chosen:
+            continue
+        if p[1].get("_item") is None and k in rr_keys:
+            nconflict += 1
             continue
         item = p[1].get("_item")
         if item is not None:
@@ -1022,16 +1038,19 @@ def accumulate(proposals, table_entries, maxadd, limits={}, factor=1.5, natural=
                 # the proposal's): the old one's sigma was earned toward another angle (Mac1 Lys29 B's chi3 entry
                 # pulled to the periodic minimum at sigma 1.2 became a rotamer target at 0.8)
                 old, new = float(fields[17]), float(chosen[k][0][17])
+                picks = int(attrs.get("picks", 0)) + 1
                 if attrs.get("rr") != cattrs["_via"] or abs((new - old + 180) % 360 - 180) > 30:
                     sig = nat if nat is not None else float(chosen[k][0][si]) * factor
+                    picks = 1
+                    attrs = {a: v for a, v in attrs.items() if a != "trial"}
                 fields[17] = chosen[k][0][17]
-                attrs = dict(attrs, rr=cattrs["_via"])
+                attrs = dict(attrs, rr=cattrs["_via"], picks=picks)
             if t == "NONBOND" and sig / factor < FLOORS[t]:
                 fields[9] = f"{float(fields[9]) + CROWBAR_STEP:.4f}"
                 nlengthened += 1
             if nat is not None:
                 sig = min(sig, nat)
-            sig = tighten(fields, sig, factor)
+            sig = tighten(fields, sig, factor, RR_FLOOR if attrs.get("rr") else None)
         else:
             # Relax; drop loose nonbond/bond/plane, and edits relaxed back to phenix's own sigma
             sig *= 1.01
@@ -1060,15 +1079,16 @@ def accumulate(proposals, table_entries, maxadd, limits={}, factor=1.5, natural=
             if rr:
                 # a chi changes phenix's restraint (start one step tighter than its sigma); phi/psi are added
                 attrs["rr"] = rr
+                attrs["picks"] = 1
                 nat = natural.get(k)
                 if nat is not None:
-                    fields[si] = f"{tighten(fields, nat, factor):.6f}"
+                    fields[si] = f"{tighten(fields, nat, factor, RR_FLOOR):.6f}"
             elif not adds:
                 fields[si] = f"{tighten(fields, float(fields[si]), factor):.6f}"
             new_entries.append((fields, attrs))
             nadded += 1
 
-    return new_entries, ntightened, nlengthened, nadded, nnatural
+    return new_entries, ntightened, nlengthened, nadded, nnatural, nconflict
 
 def write_table(entries, table_path):
     if os.path.exists(table_path):
@@ -1231,8 +1251,8 @@ def main():
     nrefreshed = refresh_ideals(table, load_ideals(args.fullgeo))
     geo_ideals = load_geo_ideals(args.geo)
     natural = natural_sigmas(args.fullgeo, geo_ideals, dihedrals)
-    new_entries, ntightened, nlengthened, nadded, nnatural = accumulate(proposals, table, args.maxadd, limits,
-                                                                        args.tighten, natural)
+    new_entries, ntightened, nlengthened, nadded, nnatural, nconflict = accumulate(proposals, table, args.maxadd,
+                                                                                   limits, args.tighten, natural)
 
     write_table(new_entries, args.table)
     table_keys = set()
@@ -1262,7 +1282,8 @@ def main():
         print(f"fudgeify: rotamer/Rama: {sum(1 for t, f in rr if t == 'ROTA')} chi and"
               f" {sum(1 for t, f in rr if t == 'RAMA')} phi/psi entries in the table, from"
               f" {len(set(p[1]['_item'] for p in proposals if p[1].get('_item')))} residues proposed;"
-              f" {nintra} crowbars inside {len(rres)} rotamer residues dropped")
+              f" {nintra} crowbars inside {len(rres)} rotamer residues dropped;"
+              f" {nconflict} other-category proposals for rr entries passed over")
 
 if __name__ == "__main__":
     main()

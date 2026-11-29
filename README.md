@@ -72,6 +72,12 @@ ground_factory_runme.com  model.pdb  data.mtz  [options]
   rotas=N ramas=N    with rotarama, residues restrained per cycle (default maxadd)
   rr_cut=2 rr_fav=5  with rotarama, the score (%) below which a residue is
                      chosen, and the score of the conformation it is pulled to
+  graduate=0         if 1 (with rotarama), a rotamer/Rama restraint the data
+                     refuse becomes an override (see Graduation below)
+  grad_picks=3 grad_max=1 grad_retry=30 grad_force=0.2 grad_k=10 grad_abs=5
+                     with graduate: picks before a trial, trials per iteration,
+                     iterations before an accepted residue is tried again, the
+                     trial's forcing sigma (°) and its thresholds
 ```
 
 **Outputs**
@@ -369,7 +375,41 @@ rotamer hides contacts of the new one (Mac1 Lys29 B: a CA…CD crowbar removed
 HA…HD3 from phenix's nonbonded terms, and they sat at 1.7–1.8 Å in the Favored
 rotamer).  A residue named in the override file is left alone (a TORSION OVERRIDE on
 N/CA/C atoms protects its Rama item, any other its rotamer): a bona fide outlier,
-one the data hold, belongs there.
+one the data hold, belongs there.  A rotamer/Rama entry is never tightened past
+2° (`RR_FLOOR`), counts its residue's picks (`picks=N`), and no other category's
+proposal tightens it: the scorer's torsion term can call a rotamer target an
+outlier (Mac1 Asp22 A chi2 −76° vs −30 ± 20), and the torsion category then
+tightened the entry every cycle, keeping the rotamer target, down to 0.01°, where
+its chis bent bonds instead.
+
+**Graduation** (ground_factory `graduate=1`, `grad_step.py`).  A residue the data
+hold short of its target is picked again every cycle; its atoms barely move, so the
+difference map hardly changes and the factory's own maps show nothing.  You see the
+data's objection when you force the geometry.  After scoring each iteration, before
+fudgeify, a residue whose rr entries have `grad_picks` picks or more and which the
+handler proposes again is tried (`grad_max` per iteration, the highest energy first;
+not again for `grad_retry` iterations if the data accept it).  The trial cuts a
+sphere out of the iteration's refined model by whole residues (those with an atom
+within 5 Å of the residue are refined, those within 5 Å of a refined atom are a fixed
+shell), makes local data by the region trick: (Fo − |Fmodel|)·exp(iφmodel) of the
+full model as a map, zeroed beyond 3 Å of every refined atom, plus the cut model's
+own Fcalc (atoms only).  It then refines the sphere twice with the iteration's own
+restraints and settings (no holdme, no bulk solvent, 5 cycles from the model the
+iteration refined from): free, without the residue's rr edits, and forced, with
+them at σ `grad_force`.  The increase of the largest |mFo−DFc| within 0.8 Å of the
+atoms the restraint moves (forced − free, in units of the free map's rms inside the
+mask) is compared with every other refined residue's.  Refused (≥ `grad_abs` and
+≥ median + `grad_k`·1.4826·MAD of the others, with the forced run on its targets):
+TORSION OVERRIDE lines at the free run's angles (each chi, or psi; σ the scorer's,
+15° for psi) are appended to overrides.txt and the residue's rr entries leave the
+table; the handler then leaves it alone and the scorer drops its rotamer or Rama
+item.  An override offers the scorer a second ideal (the lower energy counts) for
+that torsion in every conformer of the residue number, and drops the item for every
+conformer.  Mac1 Gln118 (rr3 iteration 048): free −78/60/−104°, forced to its
+target −72/93/−56°, +41 local rms at its side chain against ≤ +0.9 for every other
+residue.  The logged wE drops when a residue graduates (its item leaves the score).
+Log: graduations.txt (one line per trial), grad_NNN.log, the trial's files in
+grad/NNN_CAT_LABEL/.
 
 **Usage**
 

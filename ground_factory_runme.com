@@ -81,6 +81,19 @@
 #     rotas=N ramas=N    with rotarama, residues restrained per cycle (default maxadd)
 #     rr_cut=2 rr_fav=5  with rotarama, the score (%) below which an item is chosen,
 #                        and the score of the conformation it is pulled to
+#     graduate=0         if 1 (with rotarama), after scoring each iteration a residue
+#                        picked grad_picks times or more and proposed again is tried
+#                        (grad_step.py): a sphere around it is refined locally against
+#                        masked add-back data with its rotamer/Rama restraints removed
+#                        and at sigma grad_force; if the forced run raises mFo-DFc at
+#                        its atoms by >= grad_abs local rms and >= median + grad_k MAD
+#                        of the other residues, the data refuse it: TORSION OVERRIDE
+#                        lines at the free run's angles go to overrides.txt and its
+#                        rr entries leave the table.  Log: graduations.txt, grad_NNN.log
+#     grad_picks=3 grad_max=1 grad_retry=30 grad_force=0.2 grad_k=10 grad_abs=5
+#                        with graduate: picks before a trial, trials per iteration,
+#                        iterations before an accepted residue is tried again, and
+#                        the trial's forcing sigma (deg) and thresholds
 #
 #   Outputs:
 #     start_NNN.pdb    phenix-refined model each iteration
@@ -128,6 +141,13 @@ set rotas         = ""
 set ramas         = ""
 set rr_cut        = 2
 set rr_fav        = 5
+set graduate      = 0
+set grad_picks    = 3
+set grad_max      = 1
+set grad_retry    = 30
+set grad_force    = 0.2
+set grad_k        = 10
+set grad_abs      = 5
 
 foreach Arg ( $* )
   set key = `echo $Arg | awk -F= '{print $1}'`
@@ -170,6 +190,13 @@ foreach Arg ( $* )
   if("$key" == "ramas")         set ramas         = $val
   if("$key" == "rr_cut")        set rr_cut        = $val
   if("$key" == "rr_fav")        set rr_fav        = $val
+  if("$key" == "graduate")      set graduate      = $val
+  if("$key" == "grad_picks")    set grad_picks    = $val
+  if("$key" == "grad_max")      set grad_max      = $val
+  if("$key" == "grad_retry")    set grad_retry    = $val
+  if("$key" == "grad_force")    set grad_force    = $val
+  if("$key" == "grad_k")        set grad_k        = $val
+  if("$key" == "grad_abs")      set grad_abs      = $val
 end
 if("$crowbars" == "") set crowbars = $maxadd
 if("$bonds" == "")    set bonds    = $maxadd
@@ -210,6 +237,8 @@ set PHENIXRUN = "phenix.refine"
 # interpolated CDL in refinement only matters with CDL on there
 set refine_cdl_on = `echo $refine_cdl | awk '{print (tolower($1)=="true" || $1=="1")}'`
 if($cdl_interp && $refine_cdl_on) set PHENIXRUN = "phenix.python ${scriptdir}/cdl_interp.py phenix.command_line.phenix_refine"
+# the graduation step's local refinements run inside this job
+set GRADPHENIX = "$PHENIXRUN"
 if($srun) set PHENIXRUN = "srun -p debug $PHENIXRUN"
 
 # phenix's default target is least-squares for the first two macro-cycles and
@@ -236,6 +265,11 @@ endif
 # without molprobify's fudge files only fudgeify can restrain the outliers
 if("$rotarama" == "1" && ("$engine" != "phenix" || "$fudgeify" != "1")) then
   echo "ERROR: rotarama=1 needs engine=phenix and fudgeify=1"
+  exit 1
+endif
+# graduation tries the rotamer/Rama handler's restraints
+if("$graduate" == "1" && "$rotarama" != "1") then
+  echo "ERROR: graduate=1 needs rotarama=1"
   exit 1
 endif
 if("$scorer" == "wE_v2" && ("$engine" != "phenix" || "$fudgeify" != "1")) then
@@ -429,13 +463,19 @@ foreach x ( `seq 1 $maxcycles` )
     echo "=== SNAP iteration $num : wxc_scale=$snap_wxc ==="
   endif
 
-  # Skip if this iteration's output already exists
-  if(-e ${prefix}_${num}.pdb) goto already_done
+  # the model this iteration refines from (the graduation step's trials start there too),
+  # and the override file as it is now (the graduation step adds to it)
+  set itrstart = $startpdb
+  set overridearg = ""
+  if(-s overrides.txt) set overridearg = "overridefile=overrides.txt"
 
   # phenix ignores wxc_scale when wxc is fixed, but still applies wxu_scale
   set weightargs = ""
   if($fixweights) set weightargs = `awk -v s=$wxc_now '{print "target_weights.fix_wxc=" $1*s, "target_weights.fix_wxu=" $2}' fixed_weights.txt`
   if($fixweights && "$fix_wxc" != "") set weightargs = `awk -v x=$fix_wxc -v s=$wxc_now -v w=$wxc '{print "target_weights.fix_wxc=" x*s/w, "target_weights.fix_wxu=" $2}' fixed_weights.txt`
+
+  # Skip if this iteration's output already exists
+  if(-e ${prefix}_${num}.pdb) goto already_done
 
   if("$engine" == "refmac") then
     # Val1 H1 renamed and LINK records dropped, as for the final REFMAC step;
@@ -573,6 +613,35 @@ EOF
         break
       endif
       set rrarg = "rotarama=${prefix}_${num}_rotarama.txt"
+      # graduation: a residue the data refuse becomes an override (grad_step.py);
+      # phenix_fudge.eff is still the one this iteration refined with
+      if("$graduate" == "1") then
+        set gradeffs = "noocc.eff phenix_fudge.eff"
+        set gradcifs = ""
+        if("$ssargs" != "") then
+          set gradeffs = "noocc.eff ss_link.eff phenix_fudge.eff"
+          set gradcifs = "ss_link.cif"
+        endif
+        phenix.python ${scriptdir}/grad_step.py itr=$num model=${prefix}_${num}.pdb start=$itrstart \
+          data=$mtzfile rotarama=${prefix}_${num}_rotarama.txt fullgeo=${prefix}_${num}_fullgeo.txt \
+          effs="$gradeffs" cifs="$gradcifs" phenix="$GRADPHENIX" \
+          args="$targetarg $omegaarg $weightargs cdl=${refine_cdl}" \
+          picks=$grad_picks max=$grad_max retry=$grad_retry force=$grad_force k=$grad_k abs=$grad_abs \
+          >&! grad_${num}.log
+        grep -a '^graduate:' grad_${num}.log
+        set gradfail = `grep -a -c Traceback grad_${num}.log`
+        if($gradfail > 0) then
+          echo "WARNING: grad_step.py failed at iteration $num, see grad_${num}.log; continuing"
+        endif
+        set nrefused = `awk '/^graduate: [0-9]+ refused/{n=$2} END{print n+0}' grad_${num}.log`
+        if($nrefused > 0) then
+          # the graduated residues leave the handler's list
+          set overridearg = "overridefile=overrides.txt"
+          phenix.python ${scriptdir}/rotarama_targets.py ${prefix}_${num}.pdb $overridearg \
+            cut=$rr_cut fav=$rr_fav out=${prefix}_${num}_rotarama.txt
+        endif
+        echo "overrides: `grep -c OVERRIDE overrides.txt` lines after iteration $num"
+      endif
     endif
     python3 ${scriptdir}/fudgeify.py ${prefix}_${num}_fullgeo.txt \
       $fudgeargs $omegafudge outfile=phenix_fudge.eff $overridearg \
