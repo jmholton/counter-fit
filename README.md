@@ -78,7 +78,7 @@ ground_factory_runme.com  model.pdb  data.mtz  [options]
 | `fudge_table.txt` | fudgeify state: sigma history across cycles |
 | `start_NNN_crowbars.txt` | contacts each crowbar switches off or weakens in phenix |
 | `ground_factory.lock` | host and PID of the run using this directory |
-| `fixed_weights.txt` | wxc and wxu from iteration 001, unscaled |
+| `fixed_weights.txt` | wxc and wxu from iteration 001, unscaled (kept on a restart) |
 | `backoff.txt` | with `backoff=1`: iteration, wE, best wE, level, fudgeify's arguments |
 | `fmodelme.pdb` | final model after REFMAC B-factor convergence |
 | `nonoise.mtz` / `simplenoise.mtz` | ideal / ~3%-noisy structure factors, at the resolution of the input mtz |
@@ -96,8 +96,8 @@ ground_factory_runme.com  model.pdb  data.mtz  [options]
 6. 1 % sigma escalation on all entries in `refmac_opts.txt`
 
 The loop stops at `maxcycles`, or when phenix, molprobify or fudgeify fails.
-The final REFMAC step starts from the last iteration (with `backoff=1`, from
-the best).
+The final REFMAC step starts from the iteration with the lowest wE in
+`itr_vs_energy.txt` (the last one if none is readable).
 
 **X-ray weights.**  phenix normally recomputes its X-ray weights (wxc, wxu)
 every macro-cycle from gradient norms, and a new or tightened restraint can
@@ -108,7 +108,10 @@ and every later iteration passes `fix_wxc = wxc × wxc_scale` (phenix ignores
 `wxc_scale` once wxc is fixed) and `fix_wxu = wxu` (phenix still applies
 `wxu_scale`).  phenix's default target is least-squares for the first two
 macro-cycles and ml after, with weights ~10× apart, so every iteration uses
-`main.target=ml`.
+`main.target=ml`.  An existing `fixed_weights.txt` is kept: a run started
+with a carried `default.geo` and `start_001.log` (no reference run) has its
+`start_001.log` overwritten by iteration 001, run at the fixed weights, so
+re-reading it on a restart would scale wxc by `wxc_scale` twice.
 
 **Back-off.**  The number of restraints added or tightened per cycle is
 otherwise fixed, however small the outliers have become, and an entry that is
@@ -247,6 +250,7 @@ cycle:
 | A crowbar chosen again at its floor | Lengthen: `dmin += 0.1` |
 | Anything else in the table | Relax: `sigma *= 1.01` |
 | NONBOND, BOND or PLANE sigma ≥ 5 | Drop (restraint resolved) |
+| BOND, ANGLE or a TORSION phenix already has, relaxed to that restraint's own sigma | Drop: past it the edit would loosen phenix's restraint (own sigma = the scorer's for bonds and angles, `default.geo`'s for dihedrals, so `omega_esd` for omegas). A looser entry that is picked is tightened from that sigma |
 
 **Crowbars** (NONBOND entries) push contacts apart: a phenix bond that only
 pushes, flat from `dmin` out to `dmin+2` (`distance_ideal = dmin+1`,

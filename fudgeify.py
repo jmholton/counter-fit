@@ -9,9 +9,13 @@ Each call is one ground_factory cycle: the worst maxadd outliers of each type
 (or bonds=N, angles=N, torsions=N, planes=N, crowbars=N for one category)
 are added or tightened (sigma/1.5, or sigma/X with tighten=X, which
 ground_factory's backoff lowers; down to the floors reweight_opts uses), and
-every other entry is relaxed (sigma*1.01); NONBOND and BOND entries are
+every other entry is relaxed (sigma*1.01); NONBOND, BOND and PLANE entries are
 dropped once relaxed to sigma 5.  A new BOND, ANGLE or TORSION entry changes
-phenix's own restraint, so it starts at natural sigma/1.5.  Every cycle, each
+phenix's own restraint, so it starts at natural sigma/1.5; such an entry is
+dropped once relaxed back to that restraint's own sigma (the scorer's for
+bonds and angles, default.geo's for dihedrals, so omega_esd for omegas), and
+is tightened from it if it is looser: past it the edit would make the
+restraint looser than phenix's own.  Every cycle, each
 BOND and ANGLE entry takes the scorer's current ideal from fullgeo: with CDL
 on in scoring, backbone ideals follow phi/psi, so an entry keeps the value the
 model is scored against now, not the one it had when it was added.  Every
@@ -166,9 +170,10 @@ def is_heavy(atomname):
     return not atomname.startswith("H")
 
 def load_dihedrals(geo_path):
-    """Atoms of every dihedral phenix already restrains, from a phenix.refine
-    .geo file, as tuples of (C, R, A, F).  phenix refuses to *add these."""
-    dihedrals = set()
+    """Every dihedral phenix already restrains, from a phenix.refine .geo
+    file: its atoms as a tuple of (C, R, A, F), mapped to its sigma (None if
+    unreadable).  phenix refuses to *add these."""
+    dihedrals = {}
     if not geo_path or not os.path.exists(geo_path):
         return dihedrals
     with open(geo_path) as f:
@@ -185,7 +190,14 @@ def load_dihedrals(geo_path):
                 pid = w[1]
                 atoms.append((blank(pid[9]), pid[10:15].strip(), pid[0:4].strip(), blank(pid[4])))
             if len(atoms) == 4:
-                dihedrals.add(tuple(atoms))
+                # ideal model delta periodicity sigma weight residual
+                next(lines, "")
+                values = next(lines, "").split()
+                try:
+                    sigma = float(values[4])
+                except (IndexError, ValueError):
+                    sigma = None
+                dihedrals[tuple(atoms)] = sigma
     return dihedrals
 
 # ---------------------------------------------------------------------------
@@ -846,6 +858,38 @@ def scorer_targets(fullgeo_path, refine_ideals, table_keys):
                 targets.append(([w[0]] + [x for a in atoms for x in a] + [f"{ideal:.4f}", f"{sigma:.6f}"], {}))
     return targets
 
+def natural_sigmas(fullgeo_path, geo_ideals, dihedrals):
+    """The sigma each restraint a table entry *changes* has in refinement
+    without the entry, keyed like entry_key in either atom order: for bonds
+    and angles the scorer's (fullgeo; scorer_targets passes it on), else
+    phenix's own (default.geo); for dihedrals phenix's own (default.geo, so
+    omega_esd for omegas).  Restraints the table adds (crowbars, planes,
+    CB-deviation and plane dihedrals phenix lacks) have none."""
+    natural = {k: s for k, (i, s) in geo_ideals.items()}
+    with open(fullgeo_path) as f:
+        for line in f:
+            if "|" not in line:
+                continue
+            head, pipe = line.rstrip().split("|", 1)
+            w = head.split()
+            if len(w) < 6 or w[0] not in ("BOND", "ANGLE") or "symop=" in pipe:
+                continue
+            try:
+                sigma = float(w[5])
+            except ValueError:
+                continue
+            n = 2 if w[0] == "BOND" else 3
+            atoms = parse_atom_specs(pipe)[:n]
+            if len(atoms) < n:
+                continue
+            for order in (atoms, atoms[::-1]):
+                natural[" ".join([w[0]] + [x for a in order for x in a])] = sigma
+    for quad, sigma in dihedrals.items():
+        if sigma:
+            for order in (quad, quad[::-1]):
+                natural[" ".join(["TORSION"] + [x for a in order for x in a])] = sigma
+    return natural
+
 def refresh_ideals(entries, ideals):
     """Give each BOND and ANGLE entry the scorer's current ideal.  Returns how
     many changed."""
@@ -864,14 +908,18 @@ def tighten(fields, sig, factor=1.5):
     """sigma/factor, not below the floor for its type, and never looser."""
     return max(sig / factor, min(sig, FLOORS.get(fields[0], 0.001)))
 
-def accumulate(proposals, table_entries, maxadd, limits={}, factor=1.5):
+def accumulate(proposals, table_entries, maxadd, limits={}, factor=1.5, natural={}):
     """Tighten or add the worst proposals of each category: limits[category]
     of them, default maxadd.  The categories are the types, except that the
     crowbar lists are CLASH and NONBOND and planes are PLANE.  Tightening
     divides sigma by factor.  Relax the rest 1%.  A crowbar tightened past
-    its floor is lengthened instead.
+    its floor is lengthened instead.  An entry that changes one of phenix's
+    restraints (natural[key] = that restraint's own sigma) is never looser
+    than it: relaxed back to it, it is dropped, since past it the edit would
+    loosen the restraint; tightened, it starts from it.
 
-    Returns the new entries and how many were tightened, lengthened and added.
+    Returns the new entries and how many were tightened, lengthened, added
+    and relaxed back to natural (dropped).
     """
     chosen = {}
     count  = {}
@@ -886,22 +934,29 @@ def accumulate(proposals, table_entries, maxadd, limits={}, factor=1.5):
     new_entries = []
     in_table = set()
     nlengthened = 0
+    nnatural = 0
     for fields, attrs in table_entries:
         fields = list(fields)
         k   = entry_key(fields, attrs)
         t   = fields[0]
         si  = sigma_index(fields)
         sig = float(fields[si])
+        nat = natural.get(k)
         in_table.add(k)
         if k in chosen:
             if t == "NONBOND" and sig / factor < FLOORS[t]:
                 fields[9] = f"{float(fields[9]) + CROWBAR_STEP:.4f}"
                 nlengthened += 1
+            if nat is not None:
+                sig = min(sig, nat)
             sig = tighten(fields, sig, factor)
         else:
-            # Relax; drop loose nonbond/bond/plane
+            # Relax; drop loose nonbond/bond/plane, and edits relaxed back to phenix's own sigma
             sig *= 1.01
             if t in ("NONBOND","BOND","PLANE") and sig >= 5.0:
+                continue
+            if nat is not None and sig >= nat:
+                nnatural += 1
                 continue
         fields[si] = f"{sig:.6f}"
         new_entries.append((fields, attrs))
@@ -922,7 +977,7 @@ def accumulate(proposals, table_entries, maxadd, limits={}, factor=1.5):
             new_entries.append((fields, attrs))
             nadded += 1
 
-    return new_entries, ntightened, nlengthened, nadded
+    return new_entries, ntightened, nlengthened, nadded, nnatural
 
 def write_table(entries, table_path):
     if os.path.exists(table_path):
@@ -1076,7 +1131,10 @@ def main():
     limits["CBDEV"] = 2 * limits.get("TORSION", args.maxadd)
     table = load_table(args.table)
     nrefreshed = refresh_ideals(table, load_ideals(args.fullgeo))
-    new_entries, ntightened, nlengthened, nadded = accumulate(proposals, table, args.maxadd, limits, args.tighten)
+    geo_ideals = load_geo_ideals(args.geo)
+    natural = natural_sigmas(args.fullgeo, geo_ideals, dihedrals)
+    new_entries, ntightened, nlengthened, nadded, nnatural = accumulate(proposals, table, args.maxadd, limits,
+                                                                        args.tighten, natural)
 
     write_table(new_entries, args.table)
     table_keys = set()
@@ -1086,7 +1144,7 @@ def main():
             atoms = [fields[i:i + 4] for i in range(1, n, 4)]
             for order in (atoms, atoms[::-1]):
                 table_keys.add(" ".join([fields[0]] + [x for a in order for x in a]))
-    targets = scorer_targets(args.fullgeo, load_geo_ideals(args.geo), table_keys)
+    targets = scorer_targets(args.fullgeo, geo_ideals, table_keys)
     write_phenix(new_entries + targets, args.outfile, dihedrals)
     listed, close = watch_crowbars(new_entries, neighbours, contacts,
                                    args.watch or prefix + "_crowbars.txt", args.sigma_fudge)
@@ -1094,6 +1152,7 @@ def main():
     ncrowbars = sum(1 for fields, attrs in new_entries if fields[0] == "NONBOND")
     print(f"fudgeify: wrote {args.outfile} from {args.fullgeo} ({len(new_entries)} table entries,"
           f" {nadded} added, {ntightened} tightened (sigma/{args.tighten:g}), {nlengthened} crowbars lengthened,"
+          f" {nnatural} relaxed back to phenix's sigma and dropped,"
           f" {nrefreshed} ideals updated, {len(targets)} scorer targets)")
     worst = ""
     if close:

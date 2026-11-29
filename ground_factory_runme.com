@@ -332,12 +332,16 @@ if(! -e default.geo) then
 endif
 
 # X-ray weights phenix chose in iteration 001, averaged over its ml
-# macro-cycles: "wxc wxu", unscaled
-awk '/using refinement target/{t=$NF}\
-     /\| wxc = /{ac+=$4;++nac; if(t=="ml"){c+=$4;++nc}}\
-     /\| wxu = /{au+=$4;++nau; if(t=="ml"){u+=$4;++nu}}\
-     END{if(nc && nu) print c/nc, u/nu; else if(nac && nau) print ac/nac, au/nau}' \
-  ${prefix}_001.log >! fixed_weights.txt
+# macro-cycles: "wxc wxu", unscaled.  Kept on a restart: with a carried
+# ${prefix}_001.log (default.geo carried, no reference run) iteration 001
+# overwrites it with a fixed-weight run, already scaled by wxc_scale
+if(! -s fixed_weights.txt) then
+  awk '/using refinement target/{t=$NF}\
+       /\| wxc = /{ac+=$4;++nac; if(t=="ml"){c+=$4;++nc}}\
+       /\| wxu = /{au+=$4;++nau; if(t=="ml"){u+=$4;++nu}}\
+       END{if(nc && nu) print c/nc, u/nu; else if(nac && nau) print ac/nac, au/nau}' \
+    ${prefix}_001.log >! fixed_weights.txt
+endif
 if($fixweights) then
   if(! -s fixed_weights.txt) then
     echo "ERROR: no wxc and wxu in ${prefix}_001.log to fix the weights at"
@@ -554,9 +558,13 @@ end
 # -----------------------------------------------------------------------
 # Step 5: Final B-factor convergence with REFMAC
 # -----------------------------------------------------------------------
-set lastpdb = `ls -1rt ${prefix}_???.pdb | tail -n 1`
-if($backoff && "$best_pdb" != "") set lastpdb = $best_pdb
-echo "=== Final REFMAC B-factor convergence from $lastpdb ==="
+# from the lowest-wE iteration (as back-off's best), else the last one
+set finalpdb = `ls -1rt ${prefix}_???.pdb | tail -n 1`
+set _best = ( `awk '$2+0==$2 && $3!="snap_reverted"{if(b=="" || $2+0<e){b=$1; e=$2+0}} END{if(b!="") print b, e}' itr_vs_energy.txt` )
+if($#_best == 2) then
+  if(-e ${prefix}_$_best[1].pdb) set finalpdb = ${prefix}_$_best[1].pdb
+endif
+echo "=== Final REFMAC B-factor convergence from $finalpdb ==="
 
 cat << EOF >! refmac_opts_final.txt
 damp 0 0.5 0
@@ -567,7 +575,7 @@ make hydr Y
 EOF
 
 # Fix H1 naming on N-terminal residue (VAL/ALA etc.) if present
-cat $lastpdb |\
+cat $finalpdb |\
   awk '/H1 .VAL .   1 /{gsub("  H1 ","  H  ")} {print}' |\
   egrep -v LINK >! refmacme.pdb
 
