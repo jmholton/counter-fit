@@ -94,6 +94,19 @@
 #                        with graduate: picks before a trial, trials per iteration,
 #                        iterations before an accepted residue is tried again, and
 #                        the trial's forcing sigma (deg) and thresholds
+#     prepass=0          if 1 (engine=phenix, fixweights=1), before each iteration's
+#                        full-body refinement the model it refines from is refined as
+#                        pp_nreg overlapping regions, each in its own P1 box against
+#                        masked add-back data (prepass.py: region_box.py, lean_box.py,
+#                        region_stitch_box.py), with this iteration's restraints and
+#                        weights; the full-body refinement then starts from the stitched
+#                        model, so fudgeify learns along that path.  A failed pre-pass
+#                        is logged and the iteration refines from its own start.
+#                        Logs: prepass_NNN.log, prepass_NNN/ (stitched.pdb, step logs)
+#     pp_nreg=16 pp_overlap=4 pp_cycles=5 pp_nproc=16
+#                        with prepass: regions (partitioned once, from the start model),
+#                        overlap (A; residues that refine with a region but are not kept),
+#                        box macro-cycles, boxes refined at once
 #
 #   Outputs:
 #     start_NNN.pdb    phenix-refined model each iteration
@@ -148,6 +161,11 @@ set grad_retry    = 30
 set grad_force    = 0.2
 set grad_k        = 10
 set grad_abs      = 5
+set prepass       = 0
+set pp_nreg       = 16
+set pp_overlap    = 4
+set pp_cycles     = 5
+set pp_nproc      = 16
 
 foreach Arg ( $* )
   set key = `echo $Arg | awk -F= '{print $1}'`
@@ -197,6 +215,11 @@ foreach Arg ( $* )
   if("$key" == "grad_force")    set grad_force    = $val
   if("$key" == "grad_k")        set grad_k        = $val
   if("$key" == "grad_abs")      set grad_abs      = $val
+  if("$key" == "prepass")       set prepass       = $val
+  if("$key" == "pp_nreg")       set pp_nreg       = $val
+  if("$key" == "pp_overlap")    set pp_overlap    = $val
+  if("$key" == "pp_cycles")     set pp_cycles     = $val
+  if("$key" == "pp_nproc")      set pp_nproc      = $val
 end
 if("$crowbars" == "") set crowbars = $maxadd
 if("$bonds" == "")    set bonds    = $maxadd
@@ -274,6 +297,11 @@ if("$graduate" == "1" && "$rotarama" != "1") then
 endif
 if("$scorer" == "wE_v2" && ("$engine" != "phenix" || "$fudgeify" != "1")) then
   echo "ERROR: scorer=wE_v2 needs engine=phenix and fudgeify=1"
+  exit 1
+endif
+# the boxes are refined at phenix's fixed weights, with phenix's restraint files
+if("$prepass" == "1" && ("$engine" != "phenix" || "$fixweights" != "1")) then
+  echo "ERROR: prepass=1 needs engine=phenix and fixweights=1"
   exit 1
 endif
 # refmac matches LABIN loosely (FP picked Fpart in a file holding both), so it gets an mtz with only its own columns
@@ -509,7 +537,28 @@ EOF
       echo "refmac matrix weight from iteration $num times ${wxc_now}: `cat refmac_weight.txt`"
     endif
   else
-    $PHENIXRUN $startpdb $mtzfile \
+    # pre-pass: overlapping regions refined in small boxes first, the full-body run from the stitched model
+    set refinestart = $startpdb
+    if("$prepass" == "1") then
+      set ppeffs = "noocc.eff phenix_holdme.eff phenix_fudge.eff"
+      set ppcifs = ""
+      if("$ssargs" != "") then
+        set ppeffs = "noocc.eff ss_link.eff phenix_holdme.eff phenix_fudge.eff"
+        set ppcifs = "ss_link.cif"
+      endif
+      phenix.python ${scriptdir}/prepass.py start=$startpdb data=$mtzfile out=prepass_${num} \
+        partition=$pdbfile regions=prepass_regions effs="$ppeffs" cifs="$ppcifs" \
+        args="$targetarg $omegaarg $weightargs wxu_scale=${wxu} cdl=${refine_cdl}" \
+        nreg=$pp_nreg overlap=$pp_overlap cycles=$pp_cycles nproc=$pp_nproc >&! prepass_${num}.log
+      set ppstatus = $status
+      grep -a '^prepass:' prepass_${num}.log
+      if($ppstatus == 0 && -s prepass_${num}/stitched.pdb) then
+        set refinestart = prepass_${num}/stitched.pdb
+      else
+        echo "WARNING: pre-pass failed at iteration $num (prepass_${num}.log): refining from $startpdb"
+      endif
+    endif
+    $PHENIXRUN $refinestart $mtzfile \
       prefix=${prefix} serial=${num} \
       $ssargs noocc.eff \
       wxc_scale=${wxc_now} wxu_scale=${wxu} $targetarg $omegaarg $weightargs \

@@ -78,7 +78,37 @@ ground_factory_runme.com  model.pdb  data.mtz  [options]
                      with graduate: picks before a trial, trials per iteration,
                      iterations before an accepted residue is tried again, the
                      trial's forcing sigma (°) and its thresholds
+  prepass=0          if 1 (engine=phenix, fixweights=1), each iteration's model
+                     is first refined as overlapping regions in small boxes, and
+                     the full-body refinement starts from the stitched result
+                     (see Region pre-pass below)
+  pp_nreg=16 pp_overlap=4 pp_cycles=5 pp_nproc=16
+                     with prepass: regions, overlap (Å), box macro-cycles,
+                     boxes refined at once
 ```
+
+**Region pre-pass** (`prepass=1`, `prepass.py`).  Before each iteration's full-body
+phenix.refine, the model it refines from is split into `pp_nreg` compact regions
+(k-means over every residue, waters included; made once, from the start model, in
+`prepass_regions_*`).  Each region, together with the residues within `pp_overlap` Å
+of it, is refined in its own P1 box: a block of the whole model's map grid wide
+enough for the region plus a 3.5 Å fixed shell and a 0.5 Å margin, holding every
+symmetry copy near the region as fixed atoms, against masked add-back data (the whole
+model's (Fo − |Fmodel|)·exp(iφ) map, zeroed beyond 3 Å of the refined atoms, plus the
+box model's own Fcalc) (`region_box.py`).  All boxes refine at once in one
+phenix.python session (`lean_box.py`: phenix.refine's own model and restraints, the
+iteration's restraint files filtered to the box (edits with a symmetry operator are
+dropped), its fixed weights, ml target, `pp_cycles` macro-cycles of sites and B, the
+fixed atoms as a constant structure-factor term, no scaling, bulk solvent or
+statistics).  Only each region's own residues go back into the model
+(`region_stitch_box.py`), and the full-body refinement starts from that model, so
+fudgeify learns its restraints along the pre-pass path.  The holdme then holds its
+atoms at the stitched positions (phenix's reference_coordinate_restraints hold the
+input).  A failed pre-pass is logged and the iteration refines from its own start.
+Logs: `prepass_NNN.log`, `prepass_NNN/` (stitched.pdb, box_g*.log, lean_box.log,
+lean_*.log, stitch.log).  Mac1 4-member ensemble (11,405 atoms, 16 regions, 4 Å
+overlap): 101 s for the boxes and 282 s for their refinement on 16 CPUs, against
+≈ 1,230 s for one 5-cycle full-body refinement.
 
 **Outputs**
 
