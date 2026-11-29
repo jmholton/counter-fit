@@ -73,7 +73,12 @@
 #                        fudgelists_runme.com rebuilds the outlier lists redo_harmonics
 #                        needs, and reweight_opts is skipped (with fudgeify=1 and
 #                        engine=phenix, which wE_v2 requires, nothing reads its output)
-#     rotarama=0         if 1 (with fudgeify), rotamer and Ramachandran items below
+#     clashsplit=1       with scorer=wE_v2, the clash term (reduce + probe) is run once
+#                        per altloc letter (its atoms plus the blank ones) and joined:
+#                        reduce's H placement with 3+ alternates at once falls back and
+#                        makes clashes that fudgeify then crowbars.  0: all at once, as
+#                        the Challenge scorer
+#     rotarama=0        if 1 (with fudgeify), rotamer and Ramachandran items below
 #                        rr_cut % are restrained toward the nearest conformation
 #                        scored >= rr_fav % (rotarama_targets.py, then fudgeify's ROTA
 #                        and RAMA categories); residues named in the override file
@@ -149,6 +154,7 @@ set lean          = 0
 set backoff       = 0
 set backoff_max   = 4
 set scorer        = molprobify
+set clashsplit    = 1
 set rotarama      = 0
 set rotas         = ""
 set ramas         = ""
@@ -203,6 +209,7 @@ foreach Arg ( $* )
   if("$key" == "backoff")       set backoff       = $val
   if("$key" == "backoff_max")   set backoff_max   = $val
   if("$key" == "scorer")        set scorer        = $val
+  if("$key" == "clashsplit")    set clashsplit    = $val
   if("$key" == "rotarama")      set rotarama      = $val
   if("$key" == "rotas")         set rotas         = $val
   if("$key" == "ramas")         set ramas         = $val
@@ -393,7 +400,8 @@ mkdir -p this start
 if(! -e start/refmac_opts_debump.txt) then
   if("$scorer" == "wE_v2") then
     set startbase = `basename $pdbfile .pdb`
-    phenix.python ${scriptdir}/wE_v2.py $pdbfile cdl=${cdl} cdl_interp=${cdl_interp} $overridearg outprefix=$startbase
+    phenix.python ${scriptdir}/wE_v2.py $pdbfile cdl=${cdl} cdl_interp=${cdl_interp} clashsplit=${clashsplit} \
+      $overridearg outprefix=$startbase
     ${scriptdir}/fudgelists_runme.com $startbase
   else
     ${scriptdir}/molprobify_runme.com $pdbfile keepgeo=1 writefudge=1 cdl=${cdl} cdl_interp=${cdl_interp} $overridearg
@@ -586,7 +594,7 @@ EOF
   if("$scorer" == "wE_v2") then
     # same log name, so the energy is read the same way
     phenix.python ${scriptdir}/wE_v2.py ${prefix}_${num}.pdb cdl=${cdl} cdl_interp=${cdl_interp} \
-      $overridearg outprefix=${prefix}_${num} | tee molprobify_${num}.log
+      clashsplit=${clashsplit} $overridearg outprefix=${prefix}_${num} | tee molprobify_${num}.log
     ${scriptdir}/fudgelists_runme.com ${prefix}_${num}
   else
     # writefudge=1 even with fudgeify: redo_harmonics and reweight_opts read
@@ -740,7 +748,8 @@ cp refmacout.pdb fmodelme.pdb
 
 echo "=== Final validation ==="
 if("$scorer" == "wE_v2") then
-  phenix.python ${scriptdir}/wE_v2.py fmodelme.pdb cdl=${cdl} cdl_interp=${cdl_interp} $overridearg outprefix=fmodelme | tee molprobify_fmodelme.log
+  phenix.python ${scriptdir}/wE_v2.py fmodelme.pdb cdl=${cdl} cdl_interp=${cdl_interp} clashsplit=${clashsplit} \
+    $overridearg outprefix=fmodelme | tee molprobify_fmodelme.log
 else
   ${scriptdir}/molprobify_runme.com fmodelme.pdb keepgeo=1 cdl=${cdl} cdl_interp=${cdl_interp} $overridearg | tee molprobify_fmodelme.log
 endif

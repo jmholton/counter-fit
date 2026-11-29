@@ -40,7 +40,10 @@ DEFAULTS = dict(
     cbdof=3,           # 3: Maxwell (3D distance); 2: Rayleigh
     cbmode='lovell',   # lovell (default: phenix.cbetadev fixed targets) | cdl (each residue's own .geo/CDL ideals)
     clashmode='probe', # probe (default: v1/v2 worst*n at -0.40 A) | smooth (C0 onset at -0.40 A, per-item Pnn) | none
-    occw=0,            # 1: weight items and category N by conformer occupancy (K-split conformer invariant)
+    clashsplit=0,      # 1: clashscore (reduce + probe) once per altloc letter on that letter's atoms plus the blank ones,
+                       #    clashes joined (a clash between two blank atoms counted once, its worst overlap); reduce's H
+                       #    placement with 3+ alternates at once falls back and makes clashes (counter-fit, 27 Nov)
+    occw=0,           # 1: weight items and category N by conformer occupancy (K-split conformer invariant)
     nscale=1.0,        # multiplier on category N inside Pnn(z, nscale*N); e.g. 10 suppresses noise-max seed scatter
     stable=0,          # 1: preset enabling round=0, cdl_interp=1, nscale=10, clashmode=smooth, occw=1, nbphysw=0.1
     pnn='exact',       # exact: erf(z/sqrt2)**N; soft: v1's softPnna
@@ -96,7 +99,8 @@ def _normalize_opts(opts):
     o.update(mapped)
     o['nboutw'] = int(_as_bool(o['nboutw'], 'nboutw'))
     o['occw'] = int(_as_bool(o['occw'], 'occw'))
-    o['stable'] = int(_as_bool(o['stable'], 'stable'))
+    o['clashsplit'] = int(_as_bool(o['clashsplit'], 'clashsplit'))
+    o['stable'] =int(_as_bool(o['stable'], 'stable'))
     o['round'] = int(_as_bool(o['round'], 'round'))
     o['cdl'] = _as_bool(o['cdl'], 'cdl')
     o['cdl_interp'] = int(_as_bool(o['cdl_interp'], 'cdl_interp'))
@@ -1078,6 +1082,8 @@ def score_files(pdb, geo, rama, rota, cbdev, coot=None, fullgeo=None, clashes=No
     """Score existing phenix outputs exactly as molprobify_v2.com does.
     fullgeo / clashes / cbdevlog / outprefix: also write counter-fit's files (see write_counterfit_files)."""
     o = _normalize_opts(opts)
+    if o['clashsplit']:
+        raise ValueError('clashsplit=1 needs the in-process mmtbx backend (phenix.molprobity scores all alternates at once)')
     rnd = bool(o['round'])
     ovr = read_overrides(o['overridefile'])
     full = parse_geo(geo, rnd, _fast_nb=True)
@@ -1527,6 +1533,37 @@ def _extract_restraint_records(grm, sites_cart, site_labels, origin_ids, round_n
                                      sigma=r6(sig), atoms=make_atoms_lbls(v.labels)))
     return recs
 
+class _JoinedClashes(object):
+    """the per-conformer clashscore runs' outliers as one result (results, and as_coot_data as mmtbx's clashscore has it)"""
+    def __init__(self, results):
+        self.results = results
+
+    def as_coot_data(self):
+        return [(r.atoms_info[0].id_str(), r.atoms_info[1].id_str(), r.overlap, r.xyz)
+                for r in self.results if r.is_outlier()]
+
+def _clashscore(M, ph, split=False):
+    """mmtbx clashscore as molprobify runs it (reduce rebuilds every H, then probe); split: once per altloc letter on
+    that letter's atoms plus the blank ones (probe never pairs different letters anyway), a clash between two blank atoms
+    (it can come from every letter's run) kept once, with its worst overlap"""
+    kw = dict(fast=False, condensed_probe=False, keep_hydrogens=False, nuclear=False)
+    letters = sorted(set(ag.altloc for ag in ph.atom_groups() if ag.altloc.strip())) if split else []
+    if len(letters) < 2:
+        return M['clashscore'](pdb_hierarchy=ph, **kw)
+    out, blank = [], {}
+    for L in letters:
+        sel = M['flex'].bool([a.parent().altloc.strip() in ('', L) for a in ph.atoms()])
+        for r in M['clashscore'](pdb_hierarchy=ph.select(sel), **kw).results:
+            if not r.is_outlier():
+                continue
+            if any(a.altloc.strip() for a in r.atoms_info):
+                out.append(r)
+                continue
+            key = tuple(a.id_str() for a in r.atoms_info)
+            if key not in blank or r.overlap < blank[key].overlap:
+                blank[key] = r
+    return _JoinedClashes(out + list(blank.values()))
+
 def _extract_validation_lists(M, raw_ph, cl_ph, o, full=None, ovr=None, include_clashes=True, need_clash_file=False, log=sys.stderr):
     """Run ramalyze, rotalyze, cbetadev on raw_ph and (optionally) clashscore on cl_ph in-process."""
     rnd = bool(o['round'])
@@ -1578,8 +1615,7 @@ def _extract_validation_lists(M, raw_ph, cl_ph, o, full=None, ovr=None, include_
     clashes, cl_res = [], None
     if include_clashes and (o['clashmode'] != 'none' or need_clash_file):
         try:
-            cl_res = M['clashscore'](pdb_hierarchy=cl_ph, fast=False, condensed_probe=False,
-                                     keep_hydrogens=False, nuclear=False)
+            cl_res = _clashscore(M, cl_ph, split=bool(o['clashsplit']))
             if o['clashmode'] != 'none':
                 for r in cl_res.results:
                     if r.is_outlier():
@@ -1906,6 +1942,8 @@ def score_model(pdb, cifs=(), workdir=None, keep=False, log=sys.stderr, fullgeo=
             raise RuntimeError('backend=mmtbx requires phenix.python (mmtbx/iotbx not importable)')
         cif_objs = _parse_cif_objects(M, cifs)
         return _score_model_mmtbx(pdb, cif_objs, o, cf=cf, log=log)
+    if o['clashsplit']:
+        raise ValueError('clashsplit=1 needs the in-process mmtbx backend (phenix.molprobity scores all alternates at once)')
     tmp = workdir or _mkdtemp()
     os.makedirs(tmp, exist_ok=True)
     try:

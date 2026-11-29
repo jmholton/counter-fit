@@ -64,6 +64,9 @@ ground_factory_runme.com  model.pdb  data.mtz  [options]
   scorer=molprobify  molprobify_runme.com, or wE_v2: wE_v2.py, the same
                      score and files in a quarter of the time (needs
                      fudgeify=1 and engine=phenix)
+  clashsplit=1       with scorer=wE_v2, the clash term is scored per
+                     conformer (see wE_v2.py below); 0: all alternates at
+                     once, as the Challenge scorer
   rotarama=0         if 1 (with fudgeify), rotamer and Ramachandran items
                      below rr_cut % are restrained toward the nearest
                      conformation scored >= rr_fav % (see Rotamers and Rama
@@ -221,8 +224,19 @@ One difference from molprobify v2: a Rama override matches its residue number
 (molprobify matches residue number mod 64, 1aho's length, so on a longer protein
 it misses its residue and drops residue n+64's); for 1aho nothing changes.
 
+The clash term, as MolProbity's clashscore, strips every H from a copy of the
+model, rebuilds them with reduce and runs probe, so every model is scored with
+the same H whatever H it comes with.  With 3 or more alternates at once reduce's
+H placement falls back to a crude one and makes clashes that are not in the
+model (on the Mac1 4-member ensemble, two thirds of its CLASH term), which
+fudgeify then crowbars on their heavy atoms.  `clashsplit=1` runs clashscore
+once per altloc letter, on that letter's atoms plus the blank ones, and joins
+the clashes (probe never pairs different letters, so the pairs are the same;
+a clash between two blank atoms can come from every letter's run and is kept
+once, with its worst overlap).  It needs the in-process backend.
+
 ```
-phenix.python wE_v2.py model.pdb  [cdl=True]  [cdl_interp=0]
+phenix.python wE_v2.py model.pdb  [cdl=True]  [cdl_interp=0]  [clashsplit=0]
                        [overridefile=overrides.txt]  [outprefix=P]
 ```
 

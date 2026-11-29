@@ -39,7 +39,7 @@ Needs only the Python 3.6+ standard library for `score_files`, `score_items`, an
 `python3`: use `/programs/phenix-2.1rc2-6037/phenix_bin/phenix.python` (also the phenix on the default PATH there).
 
 Options (defaults are the tcsh defaults): `nbmode=occ|bonds|stat|physical|both`, `nbN=occ|vdw120|vdw100`, `nboutw=0|1`,
-`nbphysw=0.0`, `cbsigma=0.032`, `cbdof=3|2`, `cbmode=lovell|cdl`, `clashmode=probe|smooth|none`, `occw=0|1`, `nscale=1.0`,
+`nbphysw=0.0`, `cbsigma=0.032`, `cbdof=3|2`, `cbmode=lovell|cdl`, `clashmode=probe|smooth|none`, `clashsplit=0|1`, `occw=0|1`, `nscale=1.0`,
 `stable=0|1`, `pnn=exact|soft`, `csda=0.6`, `cdl=True|False`, `cdl_interp=0|1`, `ignore=ARGH[,HOHH,HBON]`,
 `nbP0=1.045e-3`, `nbk=0.667`, `sigomega=4.01398721805631`, `round=1|0` (`round_numbers=True|False`), `backend=auto|mmtbx|cli`,
 `jobs=1..5` (concurrent subprocesses when `backend=cli`). Invalid option names, invalid option values, unknown positional
@@ -129,6 +129,11 @@ while keeping all defaults identical to `molprobify_v2.com`:
   clash individually with `Pnn(z, nscale·N_nb)` (suppressing `[N:balanced-ens]`'s spurious `N = 6..12` Probe/Reduce switching);
   `none` omits the Probe `CLASH` term (and skips running `clashscore` in `mmtbx` unless `clashes=`/`outprefix=` is requested,
   halving `score_model` time to `~2.7 s`).
+- `clashsplit=0|1` (counter-fit, 28 Nov; `mmtbx` backend only): `1` runs `clashscore` (Reduce + Probe) once per altloc
+  letter on that letter's atoms plus the blank ones and joins the clashes; a clash between two blank atoms is kept once,
+  with its worst overlap. With 3+ alternates at once Reduce's H placement falls back and makes clashes that are not in the
+  model (Mac1 4-member ensemble: `CLASH 52.2 → 18.2`, `wE 82.94 → 48.92`); Probe never pairs different letters, so the
+  pairs scored are the same. Default `0` = molprobify v2.
 - `nbphysw=0.0` (`float >= 0`): adds `nbphysw · nb_occ_phys` (`nb_occ_phys = Σ min(occ_a, occ_b)·soft(LJ⁺)`) so mild packing
   bumps (`LJ < 3`: `s15_rw`, `blk_rw`, `RoPE`, `Accepted2`, `island`) separate cleanly without inflating conformer splits.
 - `cbmode=lovell|cdl`: `lovell` (default) uses `phenix.cbetadev` fixed targets; `cdl` constructs `CB_ideal` analytically from
