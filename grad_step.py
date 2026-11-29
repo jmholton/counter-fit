@@ -245,7 +245,8 @@ def write_effs(o, wd, h_cut, rr_sels):
                 seen[s] = 0
         return seen[s]
     def present(scope):
-        return all(n_sel(s) >= 1 for s in sels_of(scope))
+        # every atom a selection names must be in the cut (a plane cut to fewer than 3 atoms stops phenix)
+        return all(n_sel(s) >= max(1, s.count("name ")) for s in sels_of(scope))
     files = {"free": [], "forced": []}
     nfound = 0
     targets = {}
